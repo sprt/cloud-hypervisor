@@ -57,6 +57,7 @@ fuzz_target!(|bytes| {
         PathBuf::from(""),
         false,
         false,
+        false,
         2,
         256,
         None,
