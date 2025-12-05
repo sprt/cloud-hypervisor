@@ -19,8 +19,8 @@ use crate::GuestMemoryMmap;
 use crate::VirtioInterrupt;
 use anyhow::anyhow;
 use block::{
-    async_io::AsyncIo, async_io::AsyncIoError, async_io::DiskFile, build_serial, Request,
-    RequestType, VirtioBlockConfig,
+    async_io::AsyncIo, async_io::AsyncIoError, async_io::DiskFile, build_serial, ExecuteAsync,
+    Request, RequestType, VirtioBlockConfig,
 };
 use rate_limiter::group::{RateLimiterGroup, RateLimiterGroupHandle};
 use rate_limiter::TokenType;
@@ -40,7 +40,7 @@ use std::sync::{Arc, Barrier};
 use thiserror::Error;
 use virtio_bindings::virtio_blk::*;
 use virtio_bindings::virtio_config::*;
-use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
+use virtio_bindings::virtio_ring::{VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRECT_DESC};
 use virtio_queue::{Queue, QueueOwnedT, QueueT};
 use vm_memory::{ByteValued, Bytes, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryError};
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
@@ -137,6 +137,7 @@ struct BlockEpollHandler {
     access_platform: Option<Arc<dyn AccessPlatform>>,
     read_only: bool,
     host_cpus: Option<Vec<usize>>,
+    write_zeroes_unmap: bool,
 }
 
 impl BlockEpollHandler {
@@ -157,7 +158,7 @@ impl BlockEpollHandler {
             {
                 desc_chain
                     .memory()
-                    .write_obj(e.status(), request.status_addr)
+                    .write_obj(VIRTIO_BLK_S_IOERR as u8, request.status_addr)
                     .map_err(Error::RequestStatus)?;
 
                 // If no asynchronous operation has been submitted, we can
@@ -204,19 +205,18 @@ impl BlockEpollHandler {
 
             request.set_writeback(self.writeback.load(Ordering::Acquire));
 
-            let write_zeroes_unmap = has_feature(self.acked_features, VIRTIO_BLK_F_DISCARD.into());
             let result = request.execute_async(
                 desc_chain.memory(),
                 self.disk_nsectors,
                 self.disk_image.as_mut(),
                 &self.serial,
                 desc_chain.head_index() as u64,
-                write_zeroes_unmap,
+                self.write_zeroes_unmap,
             );
 
             if let Ok(ExecuteAsync {
                 async_complete: true,
-                batch_request,
+                batch_request: _,
             }) = result
             {
                 self.inflight_requests
@@ -853,6 +853,7 @@ impl VirtioDevice for Block {
                 access_platform: self.common.access_platform.clone(),
                 read_only: self.read_only,
                 host_cpus: self.queue_affinity.get(&queue_idx).cloned(),
+                write_zeroes_unmap: (self.common.acked_features & (1u64 << VIRTIO_BLK_F_DISCARD)) != 0,
             };
 
             let paused = self.common.paused.clone();

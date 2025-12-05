@@ -27,12 +27,9 @@ vm-memory = { version = "0.14.1", features = [
   "backend-mmap",
 ] }
 vm-virtio = { path = "../vm-virtio" }
-vmm-sys-util = { workspace = true }
+vmm-sys-util = "0.12.1"
 zstd = "0.13"
 
 [dev-dependencies]
-epoll = { workspace = true }
-virtio-queue = { workspace = true, features = ["test-utils"] }
-
-[lints]
-workspace = true
+epoll = "4.3.3"
+virtio-queue = { version = "0.12.0", features = ["test-utils"] }

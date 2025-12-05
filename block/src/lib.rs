@@ -37,6 +37,7 @@ use crate::vhdx::{Vhdx, VhdxError};
 #[cfg(feature = "io_uring")]
 use io_uring::{opcode, IoUring, Probe};
 use libc::{ioctl, S_IFBLK, S_IFMT};
+use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
@@ -45,6 +46,7 @@ use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::fs::File;
 use std::io::{self, IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
+use std::mem;
 use std::os::fd::RawFd;
 use std::os::linux::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
@@ -53,14 +55,6 @@ use std::result;
 use std::sync::Arc;
 use std::sync::MutexGuard;
 use std::time::Instant;
-use std::{cmp, mem, result};
-
-#[cfg(feature = "io_uring")]
-use io_uring::{opcode, IoUring, Probe};
-use libc::{ioctl, S_IFBLK, S_IFMT};
-use log::{error, info, warn};
-use serde::{Deserialize, Serialize};
-use smallvec::SmallVec;
 use thiserror::Error;
 use virtio_bindings::virtio_blk::*;
 use virtio_queue::DescriptorChain;
@@ -75,6 +69,7 @@ use vmm_sys_util::{ioctl_io_nr, ioctl_ioc_nr};
 
 const SECTOR_SHIFT: u8 = 9;
 pub const SECTOR_SIZE: u64 = 0x01 << SECTOR_SHIFT;
+const DEFAULT_DESCRIPTOR_VEC_SIZE: usize = 32;
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -560,7 +555,10 @@ impl Request {
                 }
                 mem.write_slice(serial, data_addr)
                     .map_err(ExecuteError::Write)?;
-                return Ok(false);
+                return Ok(ExecuteAsync {
+                    async_complete: false,
+                    batch_request: None,
+                });
             }
             RequestType::Discard | RequestType::WriteZeroes => {
                 for (data_addr, data_len) in &self.data_descriptors {
@@ -571,7 +569,7 @@ impl Request {
                     // divided between several descriptors). Once we switch to a more general
                     // approach regarding how we store and parse the device buffers, we'll fix this
                     // too.
-                    if !data_len.is_multiple_of(DiscardWriteZeroes::LEN) {
+                    if data_len % DiscardWriteZeroes::LEN != 0 {
                         return Err(ExecuteError::BadRequest(Error::InvalidOffset));
                     }
                     let mut available_bytes = data_len;
@@ -618,7 +616,10 @@ impl Request {
             RequestType::Unsupported(t) => return Err(ExecuteError::Unsupported(t)),
         }
 
-        Ok(true)
+        Ok(ExecuteAsync {
+            async_complete: true,
+            batch_request: None,
+        })
     }
 
     fn handle_discard_write_zeroes_sync(
